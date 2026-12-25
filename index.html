@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Moonfall: a hidden-clan party game</title>
+<link href="https://fonts.googleapis.com/css2?family=Kaisei+Decol:wght@700&family=Figtree:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{--sky:#181638;--panel:#25224d;--line:#46417c;--ink:#f4f1ff;--mute:#b3addb;--moon:#ffdf8a;--koi:#ff8266;--owl:#62d2c3;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--sky);color:var(--ink);font:16px/1.5 Figtree,system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+main{max-width:460px;margin:0 auto;padding:16px}
+h1,h2,h3{font-family:'Kaisei Decol',Georgia,serif;margin:0 0 8px;line-height:1.2}
+h1{font-size:44px;color:var(--moon)}
+p{margin:0 0 10px}
+.mute{color:var(--mute);font-size:14px}
+.moon{width:92px;height:92px;border-radius:50%;margin:12px 0 16px;box-shadow:inset -26px -8px 0 0 var(--moon)}
+button,input{font:inherit;width:100%;border-radius:12px;padding:14px;margin:0 0 10px;border:1px solid var(--line)}
+input{background:var(--sky);color:var(--ink)}
+button{background:var(--panel);color:var(--ink);font-weight:600;cursor:pointer;text-align:left}
+button.go{background:var(--moon);border-color:var(--moon);color:#241c00;text-align:center;font-weight:800}
+button small{display:block;font-weight:400;color:var(--mute)}
+button:focus-visible,input:focus-visible{outline:3px solid var(--moon);outline-offset:2px}
+section{margin:0 0 20px}
+.prompt{border:2px solid var(--moon);border-radius:18px;padding:14px 14px 4px}
+.secret{border-radius:18px;background:var(--panel);padding:18px;text-align:center;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:none;min-height:130px}
+.koi{color:var(--koi)}.owl{color:var(--owl)}.drifter{color:var(--moon)}
+ul{list-style:none;padding:0;margin:0}
+li{padding:8px 0;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:8px}
+.dead{opacity:.5;text-decoration:line-through}
+.code{font-size:48px;font-weight:800;letter-spacing:8px;color:var(--moon)}
+details{margin:0 0 16px}summary{cursor:pointer;font-weight:600;padding:8px 0}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script>
+"use strict";
+const PHASES=['Scout','Seer','Trickster','Archer','Blade'];
+const TRICKS=[['Fox','Peek at two other players’ clans. You may swap them.'],
+ ['Scavenger','See two discarded cards and take one.'],
+ ['Gossip','Peek at a player’s clan. You may announce it.'],
+ ['Broker','Peek at a player’s clan or honor token. You may trade tokens.'],
+ ['Pickpocket','Show your clan. Take a token from someone who has more tokens.'],
+ ['Magistrate','Show your clan and remove a player. No defence works.']];
+const SPECIAL={
+ mirror:['Mirror','Defence: an Archer or Blade attacker falls instead of you.'],
+ saint:['Saint','Defence: you still fall, but gain an honor token.'],
+ puppet:['Puppeteer','If you survive, you may use this: your clan wins. A Drifter makes both clans lose.']};
+const BASIC=['Peek at a player’s clan.','Peek at a player’s clan and one of their night cards.',null,'Remove a player.','Peek at a player’s clan. You may remove them.'];
+function cardInfo(c){
+  if(c.s) return {name:SPECIAL[c.s][0],text:SPECIAL[c.s][1]};
+  const name=c.p===2?TRICKS[c.r-1][0]:PHASES[c.p];
+  return {name:name+' '+c.r,text:c.p===2?TRICKS[c.r-1][1]:BASIC[c.p]};
+}
+const houseName=h=>h.team==='drifter'?'Drifter':(h.team==='koi'?'Koi ':'Owl ')+h.rank;
+const rnd=n=>crypto.getRandomValues(new Uint32Array(1))[0]%n;
+const shuffle=a=>{for(let i=a.length-1;i>0;i--){const j=rnd(i+1);[a[i],a[j]]=[a[j],a[i]]}return a};
+const store={get(k){try{return JSON.parse(localStorage.getItem(k))}catch{return null}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch{}}};
+let myId=sessionStorage.getItem('mf-id')||store.get('mf-id');
+if(!myId){myId=Array.from({length:4},()=>rnd(1e9).toString(36)).join('');store.set('mf-id',myId)}
+
+/* ---------- host: the only device that knows every secret ---------- */
+let G=null, peer=null, conns={}, hostConn=null, view=null, code='', isHost=false, status='';
+const P=id=>G.players.find(p=>p.id===id);
+const alive=()=>G.players.filter(p=>p.alive);
+const say=t=>{G.log.unshift(t)};
+const note=(p,t)=>{p.notes.unshift(t)};
+function ask(p,title,options,text){
+  return new Promise(res=>{G.pending[p.id]={seq:++G.seq,title,text:text||'',options,res};push()});
+}
+function answer(pid,seq,i){
+  const q=G&&G.pending[pid];
+  if(!q||q.seq!==seq||!q.options[i]) return;
+  delete G.pending[pid];q.res(q.options[i].v);push();
+}
+async function pick(p,title,list,text){return ask(p,title,list.map(t=>({label:t.name,v:t})),text)}
+const others=p=>alive().filter(t=>t!==p);
+const gain=p=>{if(!G.bag.length)G.bag=newBag();p.tokens.push(G.bag.pop())};
+const newBag=()=>shuffle([...Array(14).fill(2),...Array(13).fill(3),...Array(8).fill(4)]);
+const yesNo=(p,title,yes,no,text)=>ask(p,title,[{label:no,v:false},{label:yes,v:true}],text);
+
+function lobbyAdd(id,name){
+  let p=P(id);
+  if(p) return true;
+  if(G.stage!=='lobby'||G.players.length>=11) return false;
+  let n=name.trim().slice(0,16)||'Player',base=n,i=2;
+  while(G.players.some(x=>x.name===n)) n=base+' '+i++;
+  G.players.push({id,name:n,tokens:[],hand:[],notes:[],alive:true});
+  return true;
+}
+function save(){store.set('mf-host',{code,round:G.round,bag:G.bag,players:G.players.map(({id,name,tokens})=>({id,name,tokens}))})}
+
+async function playRound(){
+  G.round++;G.stage='draft';G.log=[];G.pending={};G.result=null;save();
+  const n=G.players.length,houses=[];
+  for(let r=1;r<=Math.floor(n/2);r++) houses.push({team:'koi',rank:r},{team:'owl',rank:r});
+  if(n%2) houses.push({team:'drifter',rank:0});
+  shuffle(houses);
+  const deck=[];
+  for(const p of [0,1,2,3,4]) for(let r=1;r<=6;r++) deck.push({p,r});
+  deck.push({s:'mirror'},{s:'saint'},{s:'puppet'});
+  shuffle(deck);
+  G.players.forEach((p,i)=>{p.house=houses[i];p.seen={...houses[i]};p.alive=true;p.shown=false;p.hand=[];p.notes=[];p.draft=deck.splice(0,3)});
+  G.discard=deck;
+  const draftPick=p=>ask(p,'Keep one night card',p.draft.map((c,i)=>({label:cardInfo(c).name,sub:cardInfo(c).text,v:i})),'Only you can see these.')
+    .then(i=>p.hand.push(...p.draft.splice(i,1)));
+  await Promise.all(G.players.map(draftPick));
+  const passed=G.players.map(p=>p.draft);
+  G.players.forEach((p,i)=>p.draft=passed[(i-1+n)%n]);
+  await Promise.all(G.players.map(draftPick));
+  G.players.forEach(p=>{G.discard.push(...p.draft);p.draft=[]});
+
+  G.stage='night';
+  for(let ph=0;ph<5;ph++){
+    G.phase=ph;
+    const played=[];
+    // Everyone alive answers every phase, so waiting never gives away who holds a card.
+    await Promise.all(alive().map(async p=>{
+      const mine=p.hand.filter(c=>c.p===ph);
+      const c=await ask(p,PHASES[ph]+' phase',[{label:'Stay in the shadows',v:null},...mine.map(c=>({label:'Play '+cardInfo(c).name,sub:cardInfo(c).text,v:c}))],
+        mine.length?'If you don’t play it now, you lose the chance.':'You have nothing to play now. Tap to continue.');
+      if(c) played.push({p,c});
+    }));
+    played.sort((a,b)=>a.c.r-b.c.r);
+    played.forEach(({p,c})=>say(p.name+' reveals '+cardInfo(c).name));
+    for(const {p,c} of played){
+      p.hand.splice(p.hand.indexOf(c),1);
+      if(!p.alive){say(p.name+' has fallen, so '+cardInfo(c).name+' does nothing');continue}
+      await resolve(p,c);
+    }
+  }
+  await endRound();
+}
+
+async function resolve(p,c){
+  const title=cardInfo(c).name;
+  if(!others(p).length) return;
+  if(c.p===2) return trick(p,c,title);
+  const t=await pick(p,title+': choose a player',others(p));
+  if(c.p===0){note(p,t.name+' is '+houseName(t.house));say(p.name+' scouts '+t.name)}
+  if(c.p===1){
+    const nc=t.hand.length?cardInfo(t.hand[rnd(t.hand.length)]).name:'nothing';
+    note(p,t.name+' is '+houseName(t.house)+' and holds '+nc);say(p.name+' reads '+t.name)
+  }
+  if(c.p===3) await attack(p,t);
+  if(c.p===4){
+    note(p,t.name+' is '+houseName(t.house));
+    if(await yesNo(p,t.name+' is '+houseName(t.house),'Remove '+t.name,'Spare them')) await attack(p,t);
+    else say(p.name+' spares '+t.name);
+  }
+}
+
+async function attack(a,t){
+  say(a.name+' attacks '+t.name);
+  const opts=[{label:'Accept your fate',v:null},...t.hand.filter(c=>c.s==='mirror'||c.s==='saint').map(c=>({label:'Use '+cardInfo(c).name,sub:cardInfo(c).text,v:c}))];
+  const d=await ask(t,a.name+' is attacking you',opts);
+  if(d){t.hand.splice(t.hand.indexOf(d),1);say(t.name+' reveals '+cardInfo(d).name)}
+  if(d&&d.s==='mirror'){a.alive=false;say(a.name+' falls');return}
+  if(d&&d.s==='saint') gain(t);
+  t.alive=false;say(t.name+' falls');
+}
+
+async function trick(p,c,title){
+  const r=c.r;
+  if(r===1){
+    if(others(p).length<2) return;
+    const a=await pick(p,title+': first player',others(p));
+    const b=await pick(p,title+': second player',others(p).filter(t=>t!==a));
+    const txt=a.name+' is '+houseName(a.house)+', '+b.name+' is '+houseName(b.house);
+    note(p,txt);
+    if(await yesNo(p,txt,'Swap their clans','Leave them')){[a.house,b.house]=[b.house,a.house];note(p,'You swapped '+a.name+' and '+b.name)}
+    say(p.name+' visits '+a.name+' and '+b.name);
+  }else if(r===2){
+    shuffle(G.discard);
+    const two=G.discard.slice(0,2);
+    if(!two.length) return;
+    const k=await ask(p,'Take a discarded card',two.map(x=>({label:cardInfo(x).name,sub:cardInfo(x).text,v:x})));
+    G.discard.splice(G.discard.indexOf(k),1);
+    if(!k.s&&k.p<=G.phase){
+      if(await yesNo(p,'Play '+cardInfo(k).name+' now?','Play it','Let it go')){say(p.name+' digs up '+cardInfo(k).name);await resolve(p,k)}
+    }else p.hand.push(k);
+  }else if(r===3){
+    const t=await pick(p,title+': choose a player',others(p));
+    note(p,t.name+' is '+houseName(t.house));
+    if(await yesNo(p,t.name+' is '+houseName(t.house),'Tell everyone','Keep it quiet')) say(p.name+' announces: '+t.name+' is '+houseName(t.house));
+    else say(p.name+' peeks at '+t.name);
+  }else if(r===4){
+    const t=await pick(p,title+': choose a player',others(p));
+    const i=t.tokens.length?rnd(t.tokens.length):-1;
+    const look=i<0?false:await yesNo(p,'What do you peek at?','An honor token','Their clan');
+    const seen=look?t.name+' has a token worth '+t.tokens[i]:t.name+' is '+houseName(t.house);
+    note(p,seen);say(p.name+' bargains with '+t.name);
+    if(i>=0&&p.tokens.length){
+      const mine=await ask(p,seen,[{label:'Don’t trade',v:-1},...p.tokens.map((v,j)=>({label:'Trade your token worth '+v,v:j}))]);
+      if(mine>=0){const j=look?i:rnd(t.tokens.length);[p.tokens[mine],t.tokens[j]]=[t.tokens[j],p.tokens[mine]];say(p.name+' and '+t.name+' trade tokens')}
+    }
+  }else if(r===5){
+    p.shown=true;say(p.name+' is '+houseName(p.house));
+    const rich=G.players.filter(t=>t!==p&&t.tokens.length>p.tokens.length);
+    if(!rich.length) return;
+    const t=await ask(p,'Take a token from whom?',[{label:'Nobody',v:null},...rich.map(t=>({label:t.name,v:t}))]);
+    if(t){p.tokens.push(...t.tokens.splice(rnd(t.tokens.length),1));say(p.name+' picks '+t.name+'’s pocket')}
+  }else{
+    p.shown=true;say(p.name+' is '+houseName(p.house));
+    const t=await pick(p,'Who do you condemn?',others(p));
+    t.alive=false;say(t.name+' falls');
+  }
+}
+
+function winningClan(survivors){
+  const ranks=team=>survivors.filter(p=>p.house.team===team).map(p=>p.house.rank).sort((a,b)=>a-b);
+  const k=ranks('koi'),o=ranks('owl');
+  for(let i=0;i<Math.max(k.length,o.length);i++){
+    const a=k[i]??99,b=o[i]??99;
+    if(a!==b) return a<b?'koi':'owl';
+  }
+  return null;
+}
+
+async function endRound(){
+  let forced=null;
+  const m=alive().find(p=>p.hand.some(c=>c.s==='puppet'));
+  if(m&&await yesNo(m,'Use your Puppeteer?','Use it','Hold back',SPECIAL.puppet[1])){
+    forced=m.house.team;say(m.name+' reveals the Puppeteer');
+  }
+  const w=forced?(forced==='drifter'?null:forced):winningClan(alive());
+  const rewarded=new Set();
+  if(w) G.players.filter(p=>p.house.team===w).forEach(p=>rewarded.add(p));
+  else if(!forced) alive().forEach(p=>rewarded.add(p));
+  alive().filter(p=>p.house.team==='drifter').forEach(p=>rewarded.add(p));
+  rewarded.forEach(gain);
+  const score=p=>p.tokens.reduce((a,b)=>a+b,0);
+  const best=Math.max(...G.players.map(score));
+  const champs=best>=10?G.players.filter(p=>score(p)===best):[];
+  G.result={headline:champs.length?champs.map(p=>p.name).join(' and ')+' won the game':w?(w==='koi'?'Koi':'Owl')+' clan wins the round':'No clan wins',
+    rows:G.players.map(p=>({name:p.name,house:houseName(p.house),team:p.house.team,alive:p.alive,got:rewarded.has(p),total:champs.length?score(p):null}))};
+  G.stage=champs.length?'over':'reveal';G.pending={};save();push();
+}
+
+/* Each phone is sent only what its owner is allowed to know. */
+function viewFor(id){
+  const me=P(id),q=G.pending[id];
+  return {stage:G.stage,round:G.round,phase:G.phase,log:G.log.slice(0,30),result:G.result,
+    players:G.players.map(p=>({name:p.name,alive:p.alive,tokens:p.tokens.length,shown:p.shown?houseName(p.house):null,waiting:!!G.pending[p.id],online:p.id===myId||!!(conns[p.id]&&conns[p.id].open)})),
+    me:me&&{name:me.name,alive:me.alive,house:me.seen?{label:houseName(me.seen),team:me.seen.team}:null,hand:me.hand.map(cardInfo),notes:me.notes,tokens:me.tokens},
+    prompt:q?{seq:q.seq,title:q.title,text:q.text,options:q.options.map(o=>({label:o.label,sub:o.sub}))}:null};
+}
+function push(){
+  for(const [id,c] of Object.entries(conns)) if(c.open) c.send({t:'view',v:viewFor(id)});
+  view=viewFor(myId);render();
+}
+function skip(i){
+  const p=G.players[i],q=G.pending[p.id];
+  if(q) answer(p.id,q.seq,0);
+}
+
+/* ---------- connections ---------- */
+const PREFIX='moonfall-v1-';
+function host(name,saved){
+  isHost=true;
+  code=saved?saved.code:Array.from({length:5},()=>'ABCDEFGHJKMNPQRSTUVWXYZ'[rnd(23)]).join('');
+  G={stage:'lobby',round:saved?saved.round-1:0,players:[],log:[],pending:{},seq:Date.now(),bag:saved?saved.bag:newBag(),phase:0,discard:[],result:null};
+  if(saved) G.players=saved.players.map(p=>({...p,hand:[],notes:[],alive:true}));
+  else lobbyAdd(myId,name);
+  if(saved) G.round=Math.max(0,G.round);
+  status='Opening the room…';render();
+  peer=new Peer(PREFIX+code);
+  peer.on('open',()=>{status='';save();push()});
+  peer.on('connection',c=>{
+    let id=null;
+    c.on('data',m=>{
+      if(m.t==='join'&&typeof m.id==='string'){
+        if(m.id===myId||!lobbyAdd(m.id,String(m.name||''))){c.send({t:'no'});return}
+        id=m.id;conns[id]=c;push();
+      }else if(m.t==='choose'&&id) answer(id,m.seq,m.i);
+    });
+    c.on('close',()=>{if(id&&conns[id]===c){delete conns[id];push()}});
+  });
+  peer.on('disconnected',()=>setTimeout(()=>!peer.destroyed&&peer.reconnect(),2000));
+  peer.on('error',e=>{
+    if(e.type==='unavailable-id'){peer.destroy();setTimeout(()=>host(name,saved),3000)}
+    else{status='Connection problem ('+e.type+'). Check your internet.';render()}
+  });
+}
+function join(c,name){
+  code=c.toUpperCase().trim();status='Looking for room '+code+'…';render();
+  store.set('mf-join',{code,name});
+  if(peer) peer.destroy();
+  peer=new Peer();
+  const retry=()=>{status='Lost the room. Retrying…';render();setTimeout(()=>join(code,name),3000)};
+  peer.on('open',()=>{
+    hostConn=peer.connect(PREFIX+code,{reliable:true});
+    hostConn.on('open',()=>hostConn.send({t:'join',id:myId,name}));
+    hostConn.on('data',m=>{
+      if(m.t==='view'){view=m.v;status=''}
+      else{status='That game has already started or is full.';view=null}
+      render();
+    });
+    hostConn.on('close',retry);
+  });
+  peer.on('error',e=>{
+    if(e.type==='peer-unavailable') retry();
+    else{status='Connection problem ('+e.type+'). Check your internet.';render()}
+  });
+}
+const choose=(seq,i)=>{
+  if(isHost) answer(myId,seq,i);
+  else{hostConn.send({t:'choose',seq,i});view.prompt=null;render()}
+};
+
+/* ---------- screens ---------- */
+function h(tag,attrs,...kids){
+  const e=document.createElement(tag);
+  for(const [k,v] of Object.entries(attrs||{})) k.startsWith('on')?e[k]=v:e.setAttribute(k,v);
+  e.append(...kids.flat().filter(x=>x!==null&&x!==undefined&&x!==false));
+  return e;
+}
+const btn=(label,fn,cls)=>h('button',{class:cls||'',onclick:fn},label);
+const rules=()=>h('details',{},h('summary',{},'How to play'),
+  h('p',{},'You secretly belong to the Koi or Owl clan, with a rank. 1 is the highest. With an odd number of players, one is the Drifter, who wins a token just by surviving.'),
+  h('p',{},'Keep two night cards, then play them in order: Scout, Seer, Trickster, Archer, Blade. Lower numbers act first. Talk, bluff and lie out loud. Fallen players can still talk.'),
+  h('p',{},'The clan with the highest-ranked survivor wins, and all its members gain an honor token worth 2, 3 or 4, even the fallen. Ties go to the next survivor. First to 10 points wins.'));
+let peeking=false;
+function secretBox(me){
+  const box=h('div',{class:'secret',role:'button',tabindex:'0'});
+  const draw=()=>{
+    if(!peeking){box.replaceChildren(h('h2',{},'Hold to see your secrets'),h('p',{class:'mute'},'Keep your screen to yourself.'));return}
+    box.replaceChildren(...[
+      h('h2',{class:me.house.team},me.house.label),
+      ...me.hand.map(c=>h('p',{},h('b',{},c.name+'. '),c.text)),
+      me.tokens.length?h('p',{},'Your tokens: '+me.tokens.join(', ')+' (total '+me.tokens.reduce((a,b)=>a+b,0)+')'):null,
+      ...me.notes.map(t=>h('p',{class:'mute'},t))].filter(Boolean));
+  };
+  const set=v=>{peeking=v;draw()};
+  box.onpointerdown=()=>set(true);
+  box.onpointerup=box.onpointercancel=box.onpointerleave=()=>set(false);
+  box.onkeydown=e=>{if(e.key===' '||e.key==='Enter'){e.preventDefault();set(true)}};
+  box.onkeyup=box.onblur=()=>set(false);
+  box.oncontextmenu=e=>e.preventDefault();
+  draw();return box;
+}
+let lastHtml='';
+function render(){
+  const app=document.getElementById('app'),v=view,out=[];
+  // Don't rebuild while a finger is holding the secret card and nothing changed.
+  const sig=JSON.stringify([v,status,isHost]);
+  if(sig===lastHtml) return;
+  lastHtml=sig;peeking=false;
+  if(status) out.push(h('p',{role:'status'},status));
+  if(!v){
+    const last=store.get('mf-join')||{},saved=store.get('mf-host');
+    const name=h('input',{placeholder:'Your name',maxlength:'16','aria-label':'Your name',value:last.name||''});
+    const room=h('input',{placeholder:'Room code',maxlength:'5','aria-label':'Room code',autocapitalize:'characters',value:new URLSearchParams(location.search).get('room')||''});
+    const need=f=>()=>{if(!name.value.trim()){name.focus();return}f()};
+    out.push(h('div',{class:'moon'}),h('h1',{},'Moonfall'),h('p',{},'A hidden-clan game for 4 to 11 people in the same room, one phone each.'),
+      name,room,btn('Join game',need(()=>{if(room.value.trim().length===5)join(room.value,name.value);else room.focus()}),'go'),
+      btn('Start a new room',need(()=>host(name.value))),
+      saved?btn('Resume hosting room '+saved.code,()=>host('',saved)):null,rules());
+  }else if(v.stage==='lobby'){
+    out.push(h('p',{},'Room code'),h('div',{class:'code'},code));
+    if(isHost) out.push(btn('Share invite link',async e=>{
+      const url=location.origin+location.pathname+'?room='+code;
+      try{if(navigator.share)await navigator.share({url});else{await navigator.clipboard.writeText(url);e.target.textContent='Link copied'}}catch{}
+    }));
+    out.push(h('ul',{},v.players.map(p=>h('li',{},p.name,h('span',{class:'mute'},p.online?'':'away')))));
+    out.push(h('p',{class:'mute'},v.players.length+' of 4 to 11 players'));
+    if(isHost){
+      const b=btn('Deal the cards',()=>{if(G.players.length>=4&&G.stage==='lobby')playRound()},'go');
+      b.disabled=v.players.length<4;if(b.disabled)b.style.opacity=.5;
+      out.push(b,h('p',{class:'mute'},'You are the host. Keep this screen open for the whole game.'));
+    }else out.push(h('p',{},'Waiting for the host to deal.'));
+    out.push(rules());
+  }else{
+    out.push(h('h3',{},'Round '+v.round+(v.stage==='night'?', '+PHASES[v.phase]+' phase':v.stage==='draft'?', choosing cards':'')));
+    if(v.result){
+      out.push(h('h2',{},v.result.headline),h('ul',{},v.result.rows.map(r=>h('li',{},h('span',{class:r.alive?'':'dead'},r.name),
+        h('span',{class:r.team},r.house+(r.got?' +token':'')+(r.total!==null?', '+r.total+' pts':''))))));
+      if(isHost) out.push(h('p',{}),btn(v.stage==='over'?'Play a new game':'Deal next round',()=>{
+        if(G.stage==='over'){G.players.forEach(p=>p.tokens=[]);G.round=0;G.bag=newBag()}
+        else if(G.stage!=='reveal') return;
+        playRound();
+      },'go'));
+    }
+    if(v.me&&!v.me.alive&&!v.result) out.push(h('p',{},'You have fallen. You can still talk, and your clan can still win.'));
+    if(v.prompt) out.push(h('section',{class:'prompt'},h('h2',{},v.prompt.title),v.prompt.text?h('p',{class:'mute'},v.prompt.text):null,
+      v.prompt.options.map((o,i)=>h('button',{onclick:()=>choose(v.prompt.seq,i)},o.label,o.sub?h('small',{},o.sub):null))));
+    else if(!v.result) out.push(h('p',{role:'status'},'Waiting for the others…'));
+    if(v.me&&v.me.house&&!v.result) out.push(h('section',{},secretBox(v.me)));
+    if(!v.result) out.push(h('section',{},h('h3',{},'Players'),h('ul',{},v.players.map((p,i)=>h('li',{},
+      h('span',{class:p.alive?'':'dead'},p.name+(p.shown?' ('+p.shown+')':'')),
+      isHost&&p.waiting&&i>0?h('a',{href:'#',style:'color:var(--mute)',onclick:e=>{e.preventDefault();if(confirm('Skip '+p.name+'’s turn?'))skip(i)}},'skip'):null,
+      h('span',{class:'mute'},p.tokens+' tokens'+(p.online?'':', away')))))));
+    if(v.log.length) out.push(h('section',{},h('h3',{},'What happened'),v.log.map(t=>h('p',{},t))));
+    out.push(rules());
+  }
+  app.replaceChildren(...out.filter(Boolean));
+}
+render();
+</script>
+</body>
+</html>
