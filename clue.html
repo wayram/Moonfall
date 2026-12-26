@@ -29,7 +29,64 @@ ul{list-style:none;padding:0}li{display:flex;justify-content:space-between;paddi
 </head>
 <body>
 <main id="app"></main>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+/* Sends game messages through a public relay (works on mobile data). Keeps the same interface the game already used. */
+window.Peer=function(givenId){
+  const BROKER='wss://broker.emqx.io:8084/mqtt', ROOT='wayram-games/';
+  const rand=()=>Math.random().toString(36).slice(2)+Math.random().toString(36).slice(2);
+  const emitter=()=>{const h={};return{on(e,f){h[e]=f},emit(e,...a){if(h[e])h[e](...a)}}};
+  const P=emitter(), id=givenId||'guest-'+rand(), links={};
+  let opened=false, slow=null;
+  const client=mqtt.connect(BROKER,{clientId:'g-'+rand(),clean:true,keepalive:20,reconnectPeriod:3000,connectTimeout:10000});
+  const post=(to,msg)=>client.publish(ROOT+to,JSON.stringify(msg),{qos:1});
+  const drop=(cid,tell)=>{const l=links[cid];if(!l)return;delete links[cid];l.c.open=false;if(tell)post(l.to,{cid,bye:1});l.c.emit('close')};
+  const link=(cid,to)=>{const c=emitter();c.open=false;c.send=d=>post(to,{cid,d});links[cid]={c,to,heard:Date.now()};return c};
+  client.on('connect',()=>client.subscribe(ROOT+id,{qos:1},err=>{
+    if(err){P.emit('error',{type:'relay-refused'});return}
+    clearTimeout(slow);
+    if(!opened){opened=true;P.emit('open')}
+  }));
+  client.on('message',(topic,raw)=>{
+    let m;try{m=JSON.parse(raw)}catch{return}
+    let l=links[m.cid];
+    if(m.syn){
+      if(!l){const c=link(m.cid,m.from);c.open=true;P.emit('connection',c)}
+      post(m.from,{cid:m.cid,ack:1});return;
+    }
+    if(!l){if(m.ping&&m.from)post(m.from,{cid:m.cid,bye:1});return}
+    l.heard=Date.now();
+    if(m.ack){if(!l.c.open){l.c.open=true;l.c.emit('open')}}
+    else if(m.bye)drop(m.cid);
+    else if('d' in m)l.c.emit('data',m.d);
+  });
+  const beat=setInterval(()=>{
+    for(const [cid,l] of Object.entries(links)){
+      if(Date.now()-l.heard>25000){
+        const wasOpen=l.c.open;drop(cid,true);
+        if(!wasOpen)P.emit('error',{type:'peer-unavailable'});
+      }else post(l.to,{cid,ping:1,from:id});
+    }
+  },5000);
+  P.connect=to=>{
+    const cid=rand(),c=link(cid,to);let tries=0;
+    const knock=()=>{
+      if(!links[cid]||c.open)return;
+      if(++tries>4){delete links[cid];P.emit('error',{type:'peer-unavailable'});return}
+      post(to,{cid,syn:1,from:id});setTimeout(knock,2000);
+    };
+    knock();return c;
+  };
+  P.disconnected=false;P.destroyed=false;P.reconnect=()=>{};
+  P.destroy=()=>{
+    P.destroyed=true;clearInterval(beat);clearTimeout(slow);
+    for(const [cid,l] of Object.entries(links)){post(l.to,{cid,bye:1});delete links[cid]}
+    client.end();
+  };
+  slow=setTimeout(()=>P.emit('error',{type:'cannot reach the relay'}),15000);
+  return P;
+};
+</script>
 <script>
 "use strict";
 const WORDS=`anchor apron attic avalanche bagpipe balloon bamboo banjo barbecue beard beehive bicycle birthday biscuit blanket bonfire boomerang bridge broom bubble bucket butterfly cactus camera campfire candle canoe carnival carpet castle caterpillar cave chalk cheese chimney chocolate circus cloud clown coconut compass concert cookie coral cowboy crab crayon crocodile crown cupcake curtain dentist desert diamond dinosaur dolphin donkey dragon drum dungeon eagle earthquake echo eclipse elevator envelope eraser escalator factory fairy feather fence ferry festival fireworks flamingo flashlight flute fog fossil fountain fridge frog galaxy garage garden ghost giant giraffe glacier glove goggles gorilla gravity guitar gym hammer hammock harbour harp hedgehog helmet hermit hive holiday honey horizon hospital hurricane iceberg igloo island ivory jacket jellyfish jigsaw jungle kangaroo kettle keyboard king kite kitten knight koala ladder lagoon lantern lasso lava lemon leopard library lifeguard lighthouse lightning lizard lobster locker magnet mailbox mammoth map marathon market mask meadow medal mermaid meteor microscope mirror mitten monkey monster moose mosquito motorbike mountain museum mushroom mustache napkin necklace needle nest ninja noodle notebook nurse oasis octopus onion opera orchestra ostrich otter oven owl paddle pancake panda parachute parade parrot passport peacock peanut pearl pelican pencil penguin pepper piano picnic pillow pilot pineapple pirate pizza planet platypus pocket popcorn porcupine postcard potato prison pudding puddle pumpkin puppet puzzle pyramid quicksand quilt rabbit radio raft rainbow raincoat recipe referee reindeer rhinoceros ribbon river robot rocket rollercoaster rooster ruler saddle safari sailor salad sandcastle sandwich satellite saucepan saxophone scarecrow scarf school scissors scorpion seahorse seesaw shadow shark shield shipwreck shovel skateboard skeleton slipper sloth snail snorkel snowman sofa spaghetti spider sponge spoon squirrel stadium stamp statue stethoscope submarine suitcase sunflower sunglasses surfboard swamp sweater swing sword syrup tadpole tambourine tattoo teapot telescope tennis tent thermometer throne thunder ticket tiger toaster toilet tomato toothbrush tornado tortoise towel tractor train trampoline treasure trophy trumpet tunnel turtle tuxedo umbrella unicorn vacuum vampire vase violin volcano vulture waffle wallet walrus wand waterfall watermelon wedding whale wheelbarrow whistle wig windmill window wizard wolf wombat workshop worm yacht yoghurt zebra zipper zoo`.split(' ');

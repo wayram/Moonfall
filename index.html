@@ -34,7 +34,64 @@ details{margin:0 0 16px}summary{cursor:pointer;font-weight:600;padding:8px 0}
 </head>
 <body>
 <main id="app"></main>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+/* Sends game messages through a public relay (works on mobile data). Keeps the same interface the game already used. */
+window.Peer=function(givenId){
+  const BROKER='wss://broker.emqx.io:8084/mqtt', ROOT='wayram-games/';
+  const rand=()=>Math.random().toString(36).slice(2)+Math.random().toString(36).slice(2);
+  const emitter=()=>{const h={};return{on(e,f){h[e]=f},emit(e,...a){if(h[e])h[e](...a)}}};
+  const P=emitter(), id=givenId||'guest-'+rand(), links={};
+  let opened=false, slow=null;
+  const client=mqtt.connect(BROKER,{clientId:'g-'+rand(),clean:true,keepalive:20,reconnectPeriod:3000,connectTimeout:10000});
+  const post=(to,msg)=>client.publish(ROOT+to,JSON.stringify(msg),{qos:1});
+  const drop=(cid,tell)=>{const l=links[cid];if(!l)return;delete links[cid];l.c.open=false;if(tell)post(l.to,{cid,bye:1});l.c.emit('close')};
+  const link=(cid,to)=>{const c=emitter();c.open=false;c.send=d=>post(to,{cid,d});links[cid]={c,to,heard:Date.now()};return c};
+  client.on('connect',()=>client.subscribe(ROOT+id,{qos:1},err=>{
+    if(err){P.emit('error',{type:'relay-refused'});return}
+    clearTimeout(slow);
+    if(!opened){opened=true;P.emit('open')}
+  }));
+  client.on('message',(topic,raw)=>{
+    let m;try{m=JSON.parse(raw)}catch{return}
+    let l=links[m.cid];
+    if(m.syn){
+      if(!l){const c=link(m.cid,m.from);c.open=true;P.emit('connection',c)}
+      post(m.from,{cid:m.cid,ack:1});return;
+    }
+    if(!l){if(m.ping&&m.from)post(m.from,{cid:m.cid,bye:1});return}
+    l.heard=Date.now();
+    if(m.ack){if(!l.c.open){l.c.open=true;l.c.emit('open')}}
+    else if(m.bye)drop(m.cid);
+    else if('d' in m)l.c.emit('data',m.d);
+  });
+  const beat=setInterval(()=>{
+    for(const [cid,l] of Object.entries(links)){
+      if(Date.now()-l.heard>25000){
+        const wasOpen=l.c.open;drop(cid,true);
+        if(!wasOpen)P.emit('error',{type:'peer-unavailable'});
+      }else post(l.to,{cid,ping:1,from:id});
+    }
+  },5000);
+  P.connect=to=>{
+    const cid=rand(),c=link(cid,to);let tries=0;
+    const knock=()=>{
+      if(!links[cid]||c.open)return;
+      if(++tries>4){delete links[cid];P.emit('error',{type:'peer-unavailable'});return}
+      post(to,{cid,syn:1,from:id});setTimeout(knock,2000);
+    };
+    knock();return c;
+  };
+  P.disconnected=false;P.destroyed=false;P.reconnect=()=>{};
+  P.destroy=()=>{
+    P.destroyed=true;clearInterval(beat);clearTimeout(slow);
+    for(const [cid,l] of Object.entries(links)){post(l.to,{cid,bye:1});delete links[cid]}
+    client.end();
+  };
+  slow=setTimeout(()=>P.emit('error',{type:'cannot reach the relay'}),15000);
+  return P;
+};
+</script>
 <script>
 "use strict";
 const PHASES=['Scout','Seer','Trickster','Archer','Blade'];
